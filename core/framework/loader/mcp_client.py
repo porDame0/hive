@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 import httpx
 
-from framework.loader.mcp_errors import MCPToolNotFoundError
+from framework.loader.mcp_errors import MCPToolNotFoundError, MCPToolOutcomeUnknownError
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +57,7 @@ class MCPTool:
     description: str
     input_schema: dict[str, Any]
     server_name: str
+    annotations: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -218,7 +219,7 @@ class MCPClient:
                     # result() leaks one tool-pool thread per wedged call until
                     # the pool is exhausted and the swarm dies. Cancel, mark the
                     # transport dead, and raise a dead-session error so the
-                    # caller's retry path reconnects (_is_stdio_dead_session_error).
+                    # caller's recovery path reconnects (_is_stdio_dead_session_error).
                     # NB: "transport closed" is a classification needle for that
                     # retry path — keep it if you reword this message.
                     future.cancel()
@@ -229,20 +230,21 @@ class MCPClient:
                         "This is a TRANSPORT-LEVEL timeout inside the runtime, not an "
                         "application or browser crash — the runtime reconnects "
                         "automatically. Do NOT kill, restart, or launch any processes "
-                        "to 'fix' this; retry the tool once after ~30s, then report "
-                        "the failure and move on."
+                        "to 'fix' this. The call may have executed; do not repeat a "
+                        "side-effecting operation without checking its remote state."
                     ) from None
                 except concurrent.futures.CancelledError:
                     # The connection this call ran on was torn down (e.g. a
                     # justified force-disconnect) and _teardown_conn cancelled
                     # the in-flight task. Surface it as a dead-session error
-                    # so _call_tool_with_retry transparently retries on the
-                    # fresh generation.
+                    # so _call_tool_with_retry can restore the connection and
+                    # decide whether replaying the call is safe.
                     self._connected = False
                     raise RuntimeError(
                         f"MCP call was cancelled by a connection reset (transport closed): "
                         f"server={self.config.name}. The runtime reconnects automatically; "
-                        "retry the tool once after ~30s if needed."
+                        "The call may have executed; check its remote state before "
+                        "repeating a side-effecting operation."
                     ) from None
                 finally:
                     with self._inflight_lock:
@@ -603,6 +605,7 @@ class MCPClient:
                     description=tool_data.get("description", ""),
                     input_schema=tool_data.get("inputSchema", {}),
                     server_name=self.config.name,
+                    annotations=tool_data.get("annotations") or {},
                 )
                 self._tools[tool.name] = tool
 
@@ -631,6 +634,7 @@ class MCPClient:
                     "name": tool.name,
                     "description": tool.description,
                     "inputSchema": tool.inputSchema,
+                    "annotations": (tool.annotations.model_dump(exclude_none=True) if getattr(tool, "annotations", None) is not None else {}),
                 }
             )
 
@@ -708,7 +712,7 @@ class MCPClient:
                         return self._run_async(self._call_tool_stdio_async(tool_name, arguments, conn), conn)
                 return self._run_async(self._call_tool_stdio_async(tool_name, arguments, conn), conn)
 
-            return self._call_tool_with_retry(_stdio_call)
+            return self._call_tool_with_retry(_stdio_call, tool_name=tool_name)
         elif self.config.transport == "sse":
 
             def _sse_call() -> Any:
@@ -716,9 +720,9 @@ class MCPClient:
                 self._thread_call_gen.gen = conn.generation if conn is not None else -1
                 return self._run_async(self._call_tool_stdio_async(tool_name, arguments, conn), conn)
 
-            return self._call_tool_with_retry(_sse_call)
+            return self._call_tool_with_retry(_sse_call, tool_name=tool_name)
         elif self.config.transport == "unix":
-            return self._call_tool_with_retry(lambda: self._call_tool_http(tool_name, arguments))
+            return self._call_tool_with_retry(lambda: self._call_tool_http(tool_name, arguments), tool_name=tool_name)
         else:
             return self._call_tool_http(tool_name, arguments)
 
@@ -740,6 +744,16 @@ class MCPClient:
         # name to avoid importing anyio here.
         if type(exc).__name__ in ("ClosedResourceError", "BrokenResourceError", "EndOfStream"):
             return True
+        # The SDK reports lost replies as McpError (not RuntimeError). Use its
+        # codes so ordinary JSON-RPC/application failures are not retried.
+        try:
+            from mcp.shared.exceptions import McpError
+            from mcp.types import CONNECTION_CLOSED
+        except ImportError:
+            pass  # Keep the SDK optional until an SDK transport is used.
+        else:
+            if isinstance(exc, McpError):
+                return exc.error.code in {CONNECTION_CLOSED, httpx.codes.REQUEST_TIMEOUT}
         # mcp SDK frequently wraps transport errors in RuntimeError with a
         # readable message — match on the common signals.
         if isinstance(exc, RuntimeError):
@@ -758,55 +772,54 @@ class MCPClient:
                     return True
         return False
 
-    def _call_tool_with_retry(self, call: Any) -> Any:
-        """Retry once after reconnecting when the transport looks dead.
+    def _call_tool_with_retry(self, call: Any, *, tool_name: str) -> Any:
+        """Recover a dead connection, replaying only calls known to be safe.
 
-        Applies to all transports:
-        - **stdio**: if the subprocess died (broken pipe, closed stream,
-          session not initialized), tear it down and start a fresh one.
-        - **sse / unix / http** (httpx-backed): same treatment for
-          ``httpx.ConnectError`` / ``httpx.ReadTimeout``.
+        A timeout or broken stream does not prove the remote write failed.
+        Missing annotations therefore never authorize replay. Plain HTTP keeps
+        its existing no-retry policy.
         """
-        if self.config.transport == "stdio":
-            try:
-                return call()
-            except BaseException as original_error:
-                if not self._is_stdio_dead_session_error(original_error):
-                    raise
-                logger.warning(
-                    "Retrying MCP STDIO tool call after dead-session signal from '%s': %s",
-                    self.config.name,
-                    original_error,
-                )
-                try:
-                    self._reconnect()
-                except Exception as reconnect_error:
-                    logger.warning(
-                        "Reconnect failed for MCP STDIO server '%s': %s",
-                        self.config.name,
-                        reconnect_error,
-                    )
-                    raise original_error from reconnect_error
-                try:
-                    return call()
-                except BaseException as retry_error:
-                    raise original_error from retry_error
-
-        if self.config.transport not in {"unix", "sse"}:
+        if self.config.transport not in {"stdio", "unix", "sse"}:
             return call()
 
         try:
             return call()
-        except (httpx.ConnectError, httpx.ReadTimeout) as original_error:
-            logger.warning(
-                "Retrying MCP tool call after transport error from '%s': %s",
-                self.config.name,
-                original_error,
-            )
-            self._reconnect()
+        except Exception as original_error:
+            # _call_tool_http wraps httpx exceptions with server/tool context.
+            transport_error = original_error
+            if isinstance(original_error.__cause__, httpx.TransportError):
+                transport_error = original_error.__cause__
+            if not (isinstance(transport_error, httpx.TransportError) or self._is_stdio_dead_session_error(transport_error)):
+                raise
+            # These httpx errors occur before a request can reach the server.
+            not_sent = isinstance(transport_error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+            tool = self._tools[tool_name]
+            replay_safe = any(tool.annotations.get(hint) is True for hint in ("readOnlyHint", "idempotentHint"))
+            safe_to_retry = not_sent or replay_safe
+            # Restore connectivity for future calls even when THIS call cannot
+            # be replayed. A failed reconnect must not hide its unknown outcome.
+            try:
+                self._reconnect()
+            except Exception as reconnect_error:
+                logger.warning("Reconnect failed for MCP server '%s': %s", self.config.name, reconnect_error)
+                if not safe_to_retry:
+                    raise MCPToolOutcomeUnknownError(self.config.name, tool_name) from original_error
+                raise original_error from reconnect_error
+            if not safe_to_retry:
+                raise MCPToolOutcomeUnknownError(self.config.name, tool_name) from original_error
+            logger.warning("Retrying safe MCP tool call '%s' on server '%s'", tool_name, self.config.name)
             try:
                 return call()
-            except (httpx.ConnectError, httpx.ReadTimeout) as retry_error:
+            except Exception as retry_error:
+                # If the first attempt was safe ONLY because it was not sent,
+                # the retry's reply can still be lost after a committed write.
+                if not replay_safe:
+                    retry_transport_error = retry_error.__cause__ if isinstance(retry_error.__cause__, httpx.TransportError) else retry_error
+                    if (
+                        isinstance(retry_transport_error, httpx.TransportError)
+                        and not isinstance(retry_transport_error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+                    ) or self._is_stdio_dead_session_error(retry_transport_error):
+                        raise MCPToolOutcomeUnknownError(self.config.name, tool_name) from retry_error
                 raise original_error from retry_error
 
     async def _call_tool_stdio_async(self, tool_name: str, arguments: dict[str, Any], conn: _StdioConnection | None = None) -> Any:

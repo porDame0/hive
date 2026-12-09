@@ -3,6 +3,20 @@
 from enum import Enum
 
 
+class MCPToolOutcomeUnknownError(RuntimeError):
+    """A tool may have committed its side effect before the reply was lost."""
+
+    def __init__(self, server: str, tool_name: str):
+        self.server_name = server
+        self.tool_name = tool_name
+        super().__init__(
+            f"MCP tool '{tool_name}' on server '{server}': outcome is unknown; "
+            "the call may or may not have executed. It was not automatically replayed. "
+            "Do not retry until the remote state has been checked or server-side "
+            "deduplication with the same logical idempotency key is guaranteed."
+        )
+
+
 class MCPErrorCode(Enum):
     """Standardized error codes for MCP operations."""
 
